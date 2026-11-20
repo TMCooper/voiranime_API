@@ -10,7 +10,13 @@ from rapidfuzz import process, fuzz
 from src.core.resolver import StreamResolver
 
 class VoirAnimeScraper:
-    BASE_URL = "https://voir-anime.to"
+    BASE_URL = "https://voiranime.cx"
+    LEGACY_DOMAINS = (
+        "voir-anime.to",
+        "v5.voiranime.com",
+        "v6.voiranime.com",
+        "voiranime.com",
+    )
 
     def __init__(self, data_dir="data"):
         self.data_dir = data_dir
@@ -25,7 +31,7 @@ class VoirAnimeScraper:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
             "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Referer": "https://voir-anime.to/"
+            "Referer": f"{self.BASE_URL}/"
         }
         self.ROMAN_TO_INT = {
             'i': 1, 'ii': 2, 'iii': 3, 'iv': 4, 'v': 5,
@@ -80,11 +86,21 @@ class VoirAnimeScraper:
             limits=httpx.Limits(max_connections=30, max_keepalive_connections=15)
         ), True
 
+    def _normalize_site_url(self, url: str) -> str:
+        if not url or not isinstance(url, str):
+            return url
+        parsed = urlparse(url)
+        host = parsed.netloc.lower()
+        if any(host == dom or host.endswith(f".{dom}") for dom in self.LEGACY_DOMAINS):
+            base_host = urlparse(self.BASE_URL).netloc
+            return parsed._replace(scheme="https", netloc=base_host).geturl()
+        return url
+
     def load_catalog(self):
         if os.path.exists(self.catalog_file):
             try:
                 with open(self.catalog_file, "r", encoding="utf-8") as f:
-                    self.catalog = json.load(f)
+                    self.catalog = {k: self._normalize_site_url(v) for k, v in json.load(f).items()}
                     return self.catalog
             except Exception as e:
                 print(f"Error loading catalog file: {e}")
@@ -101,7 +117,7 @@ class VoirAnimeScraper:
         if os.path.exists(self.covers_file):
             try:
                 with open(self.covers_file, "r", encoding="utf-8") as f:
-                    self.covers = json.load(f)
+                    self.covers = {k: self._normalize_site_url(v) for k, v in json.load(f).items()}
                     return self.covers
             except Exception:
                 pass
@@ -137,7 +153,7 @@ class VoirAnimeScraper:
         if os.path.exists(self.synopses_file):
             try:
                 with open(self.synopses_file, "r", encoding="utf-8") as f:
-                    self.synopses = json.load(f)
+                    self.synopses = {self._normalize_site_url(k): v for k, v in json.load(f).items()}
                     return self.synopses
             except Exception:
                 pass
@@ -196,10 +212,18 @@ class VoirAnimeScraper:
         if os.path.exists(self.episodes_cache_file):
             try:
                 with open(self.episodes_cache_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    raw = json.load(f)
+                    return {
+                        self._normalize_site_url(k): [
+                            {**ep, "url": self._normalize_site_url(ep["url"])} if isinstance(ep, dict) and "url" in ep else ep
+                            for ep in eps
+                        ] if isinstance(eps, list) else eps
+                        for k, eps in raw.items()
+                    }
             except Exception:
                 pass
         return {}
+
 
     def save_episodes_cache(self):
         try:
@@ -212,7 +236,8 @@ class VoirAnimeScraper:
         if os.path.exists(self.streams_cache_file):
             try:
                 with open(self.streams_cache_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    raw = json.load(f)
+                    return {self._normalize_site_url(k): v for k, v in raw.items()}
             except Exception:
                 pass
         return {}
@@ -616,6 +641,7 @@ class VoirAnimeScraper:
         return ""
 
     async def _fetch_metadata_if_missing(self, anime_name: str, anime_url: str, client=None) -> tuple[str, str]:
+        anime_url = self._normalize_site_url(anime_url)
         cover = self.covers.get(anime_name, "")
         synopsis = self.synopses.get(anime_url, "")
         if not synopsis and anime_name:
@@ -1093,6 +1119,7 @@ class VoirAnimeScraper:
         return catalog
 
     async def fetch_episodes(self, anime_url: str, client=None) -> list:
+        anime_url = self._normalize_site_url(anime_url)
         clean_url = anime_url.rstrip("/") + "/"
         if clean_url in self.episodes_cache and self.episodes_cache[clean_url]:
             return self.episodes_cache[clean_url]
@@ -1207,6 +1234,7 @@ class VoirAnimeScraper:
         }
 
     async def fetch_download_link(self, episode_url: str, client=None, resolve_stream=True):
+        episode_url = self._normalize_site_url(episode_url)
         if episode_url in self.streams_cache and self.streams_cache[episode_url]:
             if not resolve_stream:
                 c = self.streams_cache[episode_url]
@@ -1256,7 +1284,7 @@ class VoirAnimeScraper:
                         src_match = re.search(r'src=["\']([^"\']+)["\']', iframe_html)
                         if src_match:
                             c_url = src_match.group(1).replace(r"\/", "/")
-                            if "voiranime" not in c_url and "sibnet" not in c_url.lower():
+                            if "voiranime" not in c_url.lower() and "voir-anime" not in c_url.lower() and "sibnet" not in c_url.lower():
                                 candidates.append((k, c_url))
                 except Exception:
                     pass
@@ -1267,7 +1295,7 @@ class VoirAnimeScraper:
                 iframes = soup.find_all("iframe")
                 for iframe in iframes:
                     src = iframe.get("src")
-                    if src and "voiranime" not in src and "sibnet" not in src.lower():
+                    if src and "voiranime" not in src.lower() and "voir-anime" not in src.lower() and "sibnet" not in src.lower():
                         candidates.append(("iframe", src))
 
             if not candidates:
