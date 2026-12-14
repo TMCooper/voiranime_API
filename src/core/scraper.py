@@ -24,6 +24,7 @@ class VoirAnimeScraper:
         self.covers_file = os.path.join(self.data_dir, "covers.json")
         self.aliases_file = os.path.join(self.data_dir, "aliases.json")
         self.synopses_file = os.path.join(self.data_dir, "synopses.json")
+        self.alt_titles_file = os.path.join(self.data_dir, "alt_titles.json")
         self.cookies_file = os.path.join(self.data_dir, "cookies.json")
         self.episodes_cache_file = os.path.join(self.data_dir, "episodes_cache.json")
         self.streams_cache_file = os.path.join(self.data_dir, "streams_cache.json")
@@ -50,6 +51,7 @@ class VoirAnimeScraper:
         self.covers = self.load_covers()
         self.aliases = self.load_aliases()
         self.synopses = self.load_synopses()
+        self.alt_titles = self.load_alt_titles()
         self.cookies = self.load_cookies()
         self.episodes_cache = self.load_episodes_cache()
         self.streams_cache = self.load_streams_cache()
@@ -164,6 +166,24 @@ class VoirAnimeScraper:
         try:
             with open(self.synopses_file, "w", encoding="utf-8") as f:
                 json.dump(self.synopses, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def load_alt_titles(self):
+        if os.path.exists(self.alt_titles_file):
+            try:
+                with open(self.alt_titles_file, "r", encoding="utf-8") as f:
+                    self.alt_titles = {self._normalize_site_url(k): v for k, v in json.load(f).items()}
+                    return self.alt_titles
+            except Exception:
+                pass
+        self.alt_titles = {}
+        return {}
+
+    def save_alt_titles(self):
+        try:
+            with open(self.alt_titles_file, "w", encoding="utf-8") as f:
+                json.dump(self.alt_titles, f, indent=2, ensure_ascii=False)
         except Exception:
             pass
 
@@ -379,7 +399,13 @@ class VoirAnimeScraper:
                     "final_score": final_score
                 })
 
-        temp_results.sort(key=lambda x: x["final_score"], reverse=True)
+        def _search_sort_key(item):
+            t = item["title"]
+            is_vf = 1 if ("(vf)" in t.lower() or (item["lien"] and "-vf" in item["lien"].lower())) else 0
+            has_sub = 1 if re.search(r'[:\-–—]', t) else 0
+            return (item["final_score"], -is_vf, -has_sub, -len(t))
+
+        temp_results.sort(key=_search_sort_key, reverse=True)
 
         # Si aucun résultat ou score faible (< 75), interroger le moteur de recherche de VoirAnime
         if not temp_results or (temp_results and temp_results[0]["final_score"] < 75):
@@ -405,7 +431,13 @@ class VoirAnimeScraper:
                 self.aliases[cleaned_search] = top_root
                 self.save_aliases()
 
-        temp_results.sort(key=lambda x: x["final_score"], reverse=True)
+        def _search_sort_key(item):
+            t = item["title"]
+            is_vf = 1 if ("(vf)" in t.lower() or (item["lien"] and "-vf" in item["lien"].lower())) else 0
+            has_sub = 1 if re.search(r'[:\-–—]', t) else 0
+            return (item["final_score"], -is_vf, -has_sub, -len(t))
+
+        temp_results.sort(key=_search_sort_key, reverse=True)
 
         final_results = []
         seen_links = set()
@@ -495,6 +527,22 @@ class VoirAnimeScraper:
 
         return False
 
+    def _is_sibling_spinoff(self, child_name: str, root_name: str) -> bool:
+        r_no_vf = re.sub(r'\(VF\)', '', root_name, flags=re.IGNORECASE).strip()
+        c_no_vf = re.sub(r'\(VF\)', '', child_name, flags=re.IGNORECASE).strip()
+        if not r_no_vf or not c_no_vf:
+            return False
+        rt = self._franchise_tokens(r_no_vf)
+        if len(rt) < 3:
+            return False
+        m_sep = re.match(r'^(.+?)\s*[:–—]\s*(.+)$', c_no_vf)
+        if not m_sep:
+            return False
+        pref_tokens = self._franchise_tokens(m_sep.group(1))
+        if len(pref_tokens) < 2 or len(pref_tokens) >= len(rt):
+            return False
+        return rt[:len(pref_tokens)] == pref_tokens
+
     def _resolve_franchise_root(self, title: str, url: str = "") -> tuple[str, str]:
         cand = re.sub(r'\(VF\)', '', title or '', flags=re.IGNORECASE).strip()
         if not cand:
@@ -510,9 +558,26 @@ class VoirAnimeScraper:
             if self._is_franchise_child(cand, cat_name) or (regex_root and self._is_franchise_child(regex_root, cat_name)):
                 parents.append((len(self._franchise_tokens(cat_name)), len(cat_name), cat_name, cat_url))
 
-        if parents:
+        if parents and not (len(parents) == 1 and self._franchise_tokens(parents[0][2]) == self._franchise_tokens(cand)):
             parents.sort(key=lambda x: (x[0], x[1]))
             return parents[0][2], parents[0][3]
+
+        if not parents or (len(parents) == 1 and self._franchise_tokens(parents[0][2]) == self._franchise_tokens(cand)):
+            m_sep = re.match(r'^(.+?)\s*[:–—]\s*(.+)$', cand)
+            if m_sep:
+                pref_tokens = self._franchise_tokens(m_sep.group(1))
+                if len(pref_tokens) >= 2:
+                    sibling_roots = []
+                    for cat_name, cat_url in self.catalog.items():
+                        is_vf = bool(re.search(r'\(VF\)', cat_name, re.IGNORECASE) or "-vf" in cat_url.lower())
+                        if is_vf or re.search(r'[:–—]', cat_name):
+                            continue
+                        ct = self._franchise_tokens(cat_name)
+                        if len(ct) > len(pref_tokens) and ct[:len(pref_tokens)] == pref_tokens:
+                            sibling_roots.append((len(ct), len(cat_name), cat_name, cat_url))
+                    if sibling_roots:
+                        sibling_roots.sort(key=lambda x: (x[0], x[1]))
+                        return sibling_roots[0][2], sibling_roots[0][3]
 
         # Fallback si seules des entrées VF ou secondaires existent dans le catalogue
         if regex_root and regex_root != cand:
@@ -640,6 +705,24 @@ class VoirAnimeScraper:
             return og_desc['content'].strip()
         return ""
 
+    def _extract_alt_titles_from_soup(self, soup: BeautifulSoup) -> list[str]:
+        titles = []
+        seen = set()
+        for item in soup.select('.post-content_item'):
+            h = item.select_one('.summary-heading')
+            c = item.select_one('.summary-content')
+            if not h or not c:
+                continue
+            label = h.get_text(strip=True).lower()
+            if label in ("native", "romaji", "english", "alternative", "synonyms", "synonymes"):
+                val = c.get_text(" ", strip=True)
+                parts = [p.strip() for p in re.split(r'\s*[;/]\s*', val)] if label in ("alternative", "synonyms", "synonymes") else [val]
+                for p in parts:
+                    if p and p.lower() not in seen:
+                        seen.add(p.lower())
+                        titles.append(p)
+        return titles
+
     async def _fetch_metadata_if_missing(self, anime_name: str, anime_url: str, client=None) -> tuple[str, str]:
         anime_url = self._normalize_site_url(anime_url)
         cover = self.covers.get(anime_name, "")
@@ -647,7 +730,8 @@ class VoirAnimeScraper:
         if not synopsis and anime_name:
             synopsis = self.synopses.get(anime_name, "")
 
-        if cover and synopsis:
+        has_alt = anime_url in self.alt_titles
+        if cover and synopsis and has_alt:
             return cover, synopsis
 
         http_client, should_close = self._get_active_client(client)
@@ -655,6 +739,12 @@ class VoirAnimeScraper:
             r = await http_client.get(anime_url)
             if r.status_code == 200:
                 soup = BeautifulSoup(r.text, 'lxml')
+                if not has_alt:
+                    extracted_alts = self._extract_alt_titles_from_soup(soup)
+                    self.alt_titles[anime_url] = extracted_alts
+                    if anime_name:
+                        self.alt_titles[anime_name] = extracted_alts
+                    self.save_alt_titles()
                 if not synopsis:
                     synopsis = self._extract_synopsis_from_soup(soup)
                     if synopsis:
@@ -726,7 +816,7 @@ class VoirAnimeScraper:
         franchise_entries = []
 
         for name, link in self.catalog.items():
-            if self._is_franchise_child(name, root_name):
+            if self._is_franchise_child(name, root_name) or self._is_sibling_spinoff(name, root_name):
                 franchise_entries.append((name, link))
 
         if not franchise_entries:
@@ -743,6 +833,16 @@ class VoirAnimeScraper:
         franchise_entries.sort(key=_entry_order)
 
         cover, synopsis = await self._fetch_metadata_if_missing(root_name, base_url, client=self.client)
+        raw_alts = list(self.alt_titles.get(base_url, []) or self.alt_titles.get(root_name, []) or [])
+        for alias_k, alias_v in self.aliases.items():
+            if alias_v.lower() == root_name.lower() and alias_k.lower() != root_name.lower():
+                raw_alts.append(alias_k)
+        alt_titles = []
+        seen_alt = {root_name.lower()}
+        for a in raw_alts:
+            if a and a.lower() not in seen_alt:
+                seen_alt.add(a.lower())
+                alt_titles.append(a)
 
         # Classifier en saisons / films / OAVs / Remakes sans jamais écraser une entrée existante distincte
         seasons_map = {
@@ -758,7 +858,11 @@ class VoirAnimeScraper:
             if is_root:
                 season_label = "Saison 1"
             else:
-                season_label = self._parse_season_label(clean_name_no_vf, root_name=root_name)
+                if not self._is_franchise_child(clean_name_no_vf, root_name) and self._is_sibling_spinoff(clean_name_no_vf, root_name):
+                    spinoff_sub = re.split(r'\s*[:–—]\s*', clean_name_no_vf, maxsplit=1)[1].strip()
+                    season_label = self._parse_season_label(spinoff_sub)
+                else:
+                    season_label = self._parse_season_label(clean_name_no_vf, root_name=root_name)
                 # Ne jamais laisser un titre secondaire écraser Saison 1
                 if season_label == "Saison 1":
                     sub = self._strip_root_prefix(clean_name_no_vf, root_name).strip(" -:–—")
@@ -813,6 +917,7 @@ class VoirAnimeScraper:
             result.append({
                 "base_url": base_url,
                 "title": root_name,
+                "alt_titles": alt_titles,
                 "cover": cover,
                 "synopsis": synopsis,
                 "Saison": s_label,
@@ -893,7 +998,7 @@ class VoirAnimeScraper:
                     break
 
         # 3. Match par numéro de saison (ex: "saison2" ou "s2" dans "Saison 2")
-        if not selected and target_s_num and ("saison" in saison_str or re.fullmatch(r's\d+', saison_str)):
+        if not selected and target_s_num and re.fullmatch(r'(?:saison|season|s)\d+', saison_str):
             for item in seasons:
                 s_item = item["Saison"].lower().replace(" ", "")
                 if s_item == f"saison{target_s_num}" or s_item == f"s{target_s_num}":
@@ -945,6 +1050,7 @@ class VoirAnimeScraper:
         return {
             "base_url": selected["base_url"],
             "title": selected["title"],
+            "alt_titles": selected.get("alt_titles", []),
             "cover": selected["cover"],
             "synopsis": synopsis,
             "Saison": selected["Saison"],
